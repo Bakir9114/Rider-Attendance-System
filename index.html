@@ -35,6 +35,8 @@ window.RIDER_CONFIG = {
   hub: { name: "Gurgaon Store", latitude: 28.461013, longitude: 77.079280, radius: 200, maxAccuracy: 100 }
 };
 
+</script>
+<script>
 'use strict';
 const cfg=window.RIDER_CONFIG;
 const DEMO=cfg.mode==='demo', app=document.getElementById('app'), $=id=>document.getElementById(id);
@@ -49,6 +51,7 @@ const initials=n=>String(n||'R').split(' ').slice(0,2).map(s=>s[0]).join('').toU
 const pill=(s,label)=>'<span class="pill '+esc(s)+'">'+esc(label||s.replace(/_/g,' '))+'</span>';
 const btn=(label,action,variant='',attrs='')=>'<button class="btn '+variant+'" data-action="'+action+'" '+attrs+'>'+esc(label)+'</button>';
 let user=null,profiles=[],events=[],approvals=[],pending=[],view='overview',selectedDay=day(),filter='',statusFilter='all',wizard=null,stream=null,cameraTimer=null,toastTimer=null,busy=false,liveReady=false,connection='Connecting',unsubs=[],subscriptions=null,FB=null,auth=null,db=null,sessionUnsub=null;
+let listenerGeneration=0,eventGeneration=0,logoutTask=null,profileReady=false,approvalReady=false,eventReady=false,listenerProblems={},authStarting=!DEMO;
 const demoKey='farmako-v2-demo-data';
 function sample(){
   const now=Date.now(),today=day(now),midnight=Date.parse(today+'T00:00:00+05:30'),at=(h,m)=>midnight+(h*60+m)*60000;
@@ -63,14 +66,16 @@ function saveDemo(d){localStorage.setItem(demoKey,JSON.stringify(d));readDemo();
 function readDemo(){const d=demoData();profiles=user?.role==='manager'?d.profiles:d.profiles.filter(p=>p.riderId===user?.riderId);events=d.events.filter(e=>user?.role==='manager'?e.day===selectedDay:e.riderId===user?.riderId);approvals=d.approvals.filter(a=>user?.role==='manager'||a.riderId===user?.riderId);pending=approvals.filter(a=>a.status==='pending');refresh();}
 window.addEventListener('storage',e=>{if(DEMO&&e.key===demoKey&&user)readDemo();});
 function toast(message,error=false){const t=$('toast');t.textContent=message;t.className='toast show'+(error?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.className='toast',4200);}
-function setBusy(v){busy=v;document.querySelectorAll('[data-action="submit-attendance"],[data-action="submit-reason"],[data-action="decision"],[data-action="cancel-approval"],button[type=submit]').forEach(b=>b.disabled=v);}
+function setBusy(v){busy=v;document.querySelectorAll('[data-action="submit-attendance"],[data-action="submit-reason"],[data-action="decision"],[data-action="cancel-approval"],[data-action="logout"],[data-action="cancel-wizard"],[data-action="wizard-back"],[data-action="nav"],button[type=submit]').forEach(b=>b.disabled=v||((b.type==='submit')&&authStarting));}
+function dataNotice(){const errors=Object.values(listenerProblems);return !DEMO&&(errors.length||!profileReady||!approvalReady||!eventReady)?'<div class="notice">'+esc(errors.length?errors.join(' · '):'Loading live attendance and approval status…')+' '+(errors.length?btn('Retry live data','retry-data','secondary'):'')+'</div>':'';}
 function brand(){return '<div class="brand"><div class="brand-mark">F+</div><div><strong>farmako</strong><small>Rider operations</small></div></div>';}
-function loginPage(){app.innerHTML='<div class="login-shell"><section class="login-art">'+brand()+'<div><h1>Every shift starts here.</h1><p>Manage attendance, delivery activity and shift approvals in one workspace.</p></div><span class="intro-bottom">Farmako Healthcare · Gurgaon Store</span></section><section class="login-form"><h2>Sign in</h2><p>Use your registered Rider ID and secret PIN.</p><form id="loginForm"><div class="fieldgroup"><label class="field-label" for="riderId">Rider / Manager ID</label><input class="field" id="riderId" placeholder="Enter ID" autocomplete="username" required></div><div class="fieldgroup"><label class="field-label" for="pin">Secret PIN</label><input class="field" type="password" id="pin" autocomplete="current-password" placeholder="Enter PIN" required></div><button class="btn full" type="submit">Sign in</button></form>'+(DEMO?'<div class="demo-options"><p>Local demo · No live records will be changed.</p><div>'+btn('Preview manager','demo-manager','secondary')+btn('Preview rider','demo-rider','secondary')+'</div><div class="spacer"></div><button class="link" data-action="reset-demo">Reset demo records</button></div>':'<p style="font-size:12px">Device binding is enabled for riders.</p>')+'</section></div>'; }
+function loginPage(){app.innerHTML='<div class="login-shell"><section class="login-art">'+brand()+'<div><h1>Every shift starts here.</h1><p>Manage attendance, delivery activity and shift approvals in one workspace.</p></div><span class="intro-bottom">Farmako Healthcare · Gurgaon Store</span></section><section class="login-form"><h2>Sign in</h2><p>Use your registered Rider ID and secret PIN.</p><form id="loginForm"><div class="fieldgroup"><label class="field-label" for="riderId">Rider / Manager ID</label><input class="field" id="riderId" placeholder="Enter ID" autocomplete="username" required></div><div class="fieldgroup"><label class="field-label" for="pin">Secret PIN</label><input class="field" type="password" id="pin" autocomplete="current-password" placeholder="Enter PIN" required></div><button class="btn full" type="submit" '+(authStarting||busy?'disabled':'')+'>' +(authStarting?'Connecting…':'Sign in')+ '</button></form>'+(DEMO?'<div class="demo-options"><p>Local demo · No live records will be changed.</p><div>'+btn('Preview manager','demo-manager','secondary')+btn('Preview rider','demo-rider','secondary')+'</div><div class="spacer"></div><button class="link" data-action="reset-demo">Reset demo records</button></div>':'<p style="font-size:12px">Device binding is enabled for riders.</p>')+'</section></div>'; }
 function navButton(v,label,icon,count){return '<button data-action="nav" data-view="'+v+'" class="'+(view===v?'active':'')+'"><span class="nav-icon">'+icon+'</span>'+label+(count?'<span class="count">'+count+'</span>':'')+'</button>';}
 function header(){return '<header class="topbar"><div class="location">⌖ &nbsp;'+esc(cfg.hub.name)+'</div><div class="top-right"><span class="live"><i class="dot" style="'+(connection==='Live'||DEMO?'':'background:#c89d3f')+'"></i>'+esc(DEMO?'Demo mode':connection)+'</span><span class="short-date">'+esc(dateLabel(day()))+'</span><button class="btn secondary mobile-brand" data-action="logout">Sign out</button></div></header>';}
 function shell(body){return '<div class="shell"><aside class="sidebar">'+brand()+'<nav class="nav">'+(user.role==='manager'?navButton('overview','Overview','▦')+navButton('approvals','Approvals','✓',pending.length)+navButton('reports','Reports','▤'):navButton('overview','My shift','◷')+navButton('history','History','▤')+navButton('approvals','Approvals','✓',pending.length))+'</nav><div class="sidebar-bottom"><div class="avatar">'+esc(initials(user.riderName))+'</div><div class="user"><strong>'+esc(user.riderName)+'</strong><small>'+esc(user.role==='manager'?'Manager':user.riderId)+'</small></div><button class="logout" title="Sign out" aria-label="Sign out" data-action="logout">↪</button></div></aside><main class="main">'+header()+(DEMO?'<div class="demo-banner">Demo workspace · Sample records only. Firebase and Google Sheets are not connected.</div>':'')+body+'</main></div>';}
 function profile(){return profiles.find(p=>p.riderId===user?.riderId)||{};}
 function attendanceStatus(p){
+  if(!p.riderId)return ['pending','Loading status'];
   if(p.pendingId)return ['pending','Approval pending'];
   if(p.active)return ['active','On shift'];
   if(p.checkInTime&&day(p.checkInTime)===day())return ['checkedout','Checked out'];
@@ -85,20 +90,20 @@ function overview(){
 function riderTable(roster){const list=roster.filter(p=>(p.riderName+' '+p.riderId).toLowerCase().includes(filter.toLowerCase())&&(statusFilter==='all'||attendanceStatus(p)[0]===statusFilter)).sort((a,b)=>a.riderName.localeCompare(b.riderName));return '<div class="table-scroll"><table><thead><tr><th>Rider</th><th>Shift</th><th>Check-in</th><th>Check-out</th><th>Status</th></tr></thead><tbody>'+list.map(p=>{const [s,label]=attendanceStatus(p);return '<tr><td><div class="rider-cell"><span class="avatar">'+esc(initials(p.riderName))+'</span><div><strong>'+esc(p.riderName)+'</strong><small>'+esc(p.riderId)+'</small></div></div></td><td>'+esc(p.shiftDay||p.active?p.shiftTime:'—')+'</td><td>'+esc(p.checkInTime&&(p.active||day(p.checkInTime)===day())?fmt(p.checkInTime):'—')+'</td><td>'+esc(p.checkOutTime&&day(p.checkOutTime)===day()?fmt(p.checkOutTime):'—')+'</td><td>'+pill(s,label)+'</td></tr>';}).join('')+'</tbody></table></div>'+(list.length?'':'<div class="empty">No riders match your filters.</div>')+'<div class="foot">Showing '+list.length+' of '+roster.length+' riders</div>';}
 function approvalPanel(){
  const all=[...new Map([...approvals,...pending].map(a=>[a.id,a])).values()].sort((a,b)=>b.timestamp-a.timestamp);
- return '<div class="page-title"><div><h1>Approvals</h1><p>'+(user.role==='manager'?'Pending exceptions and recent decisions':'Your shift exception requests')+'</p></div></div><section class="panel"><div class="panel-head"><h2>Pending requests</h2>'+pill('pending',pending.length+' pending')+'</div>'+(!pending.length?'<div class="empty">No pending requests.</div>':pending.map(a=>approvalItem(a,true)).join(''))+'</section><section class="panel"><div class="panel-head"><h2>Recent requests</h2></div>'+(all.filter(a=>a.status!=='pending').map(a=>approvalItem(a,false)).join('')||'<div class="empty">No completed requests.</div>')+'</section>';
+ return '<div class="page-title"><div><h1>Approvals</h1><p>'+(user.role==='manager'?'Pending exceptions and recent decisions':'Your shift exception requests')+'</p></div></div><section class="panel"><div class="panel-head"><h2>Pending requests</h2>'+pill('pending',pending.length+' pending')+'</div>'+(!pending.length?'<div class="empty">'+(!DEMO&&!approvalReady?'Loading requests / connection unavailable.':'No pending requests.')+'</div>':pending.map(a=>approvalItem(a,true)).join(''))+'</section><section class="panel"><div class="panel-head"><h2>Recent requests</h2></div>'+(all.filter(a=>a.status!=='pending').map(a=>approvalItem(a,false)).join('')||'<div class="empty">No completed requests.</div>')+'</section>';
 }
 function approvalItem(a,action){return '<div class="approval-item"><div><h3>'+esc(a.riderName)+' · '+esc(a.type==='checkin'?'Check-in':'Check-out')+'</h3><p>'+esc(a.shiftTime)+' · '+esc(fullDate(a.timestamp))+'</p><p>Reason: '+esc(a.reason)+'</p>'+pill(a.status,a.status[0].toUpperCase()+a.status.slice(1))+'</div>'+(action?'<div class="actions">'+(user.role==='manager'?btn('Approve','decision','','data-id="'+esc(a.id)+'" data-decision="approved"')+btn('Reject','decision','danger','data-id="'+esc(a.id)+'" data-decision="rejected"'):btn('Cancel request','cancel-approval','secondary','data-id="'+esc(a.id)+'"'))+'</div>':'')+'</div>';}
-function recordsTable(list){const sorted=[...list].sort((a,b)=>b.timestamp-a.timestamp);return '<div class="table-scroll"><table><thead><tr><th>Rider</th><th>Action</th><th>Time (IST)</th><th>Shift</th><th>System rides</th><th>System KMs</th><th>Manual orders</th><th>Manual KMs</th><th>Extra KMs</th><th>Sheet sync</th></tr></thead><tbody>'+sorted.map(e=>'<tr><td>'+esc(e.riderName)+'<br><small>'+esc(e.riderId)+'</small></td><td>'+pill(e.type==='checkin'?'active':'checkedout',e.type==='checkin'?'Check-in':'Check-out')+'</td><td>'+esc(fullDate(e.timestamp))+'</td><td>'+esc(e.shiftTime)+'</td><td>'+esc(e.totalRides??'—')+'</td><td>'+esc(e.totalKms??'—')+'</td><td>'+esc(e.manualOrders??'—')+'</td><td>'+esc(e.manualKms??'—')+'</td><td>'+esc(e.extraKms??'—')+'</td><td>'+pill(e.syncStatus==='synced'?'synced':'pending',e.syncStatus==='synced'?'Synced':e.syncError?'Retry pending':'Pending')+'</td></tr>').join('')+'</tbody></table></div>'+(sorted.length?'':'<div class="empty">No attendance records found.</div>');}
+function recordsTable(list){if(!DEMO&&!eventReady&&!list.length)return '<div class="empty">Attendance history is loading or unavailable.</div>';const sorted=[...list].sort((a,b)=>b.timestamp-a.timestamp);return '<div class="table-scroll"><table><thead><tr><th>Rider</th><th>Action</th><th>Time (IST)</th><th>Shift</th><th>System rides</th><th>System KMs</th><th>Manual orders</th><th>Manual KMs</th><th>Extra KMs</th><th>Sheet sync</th></tr></thead><tbody>'+sorted.map(e=>'<tr><td>'+esc(e.riderName)+'<br><small>'+esc(e.riderId)+'</small></td><td>'+pill(e.type==='checkin'?'active':'checkedout',e.type==='checkin'?'Check-in':'Check-out')+'</td><td>'+esc(fullDate(e.timestamp))+'</td><td>'+esc(e.shiftTime)+'</td><td>'+esc(e.totalRides??'—')+'</td><td>'+esc(e.totalKms??'—')+'</td><td>'+esc(e.manualOrders??'—')+'</td><td>'+esc(e.manualKms??'—')+'</td><td>'+esc(e.extraKms??'—')+'</td><td>'+pill(e.syncStatus==='synced'?'synced':'pending',e.syncStatus==='synced'?'Synced':e.syncError?'Retry pending':'Pending')+'</td></tr>').join('')+'</tbody></table></div>'+(sorted.length?'':'<div class="empty">No attendance records found.</div>');}
 function reports(){return '<div class="page-title"><div><h1>Attendance reports</h1><p>Firebase records by actual attendance date.</p></div>'+btn('Export CSV','export','secondary')+'</div><section class="panel"><div class="panel-head"><h2>Attendance records</h2><input class="field" style="max-width:165px" type="date" id="reportDate" value="'+esc(selectedDay)+'" aria-label="Report date"></div>'+recordsTable(events)+'<div class="foot">'+events.length+' transaction(s)</div></section>';}
 function riderHome(){
  const p=profile(),active=p.active,pendingReq=pending.find(a=>a.id===p.pendingId),latest=[...events].sort((a,b)=>b.timestamp-a.timestamp)[0];
- return '<div class="page-title"><div><h1>Hello, '+esc(user.riderName.split(' ')[0])+'</h1><p>'+esc(dateLabel(day()))+'</p></div></div><div class="rider-card"><div><section class="shift-hero"><small>My current shift</small><h2>'+esc(active?'You are on shift':'Ready to start?')+'</h2><p>'+esc(active?p.shiftTime:'Check in to record your attendance.')+'</p>'+(p.pendingId?'<p>Approval pending. Wait for manager’s decision.</p>'+btn('View request','nav','secondary','data-view="approvals"'):btn(active?'Check out':'Check in',active?'checkout':'checkin',active?'danger':'',!p.riderId?'disabled':''))+'</section>'+(pendingReq?'<div class="notice"><strong>Waiting for approval</strong><p>'+esc(pendingReq.reason)+'</p></div>':'')+'</div><section class="panel"><div class="panel-head"><h2>Today’s details</h2></div><div class="cardbody"><div class="detail-row"><span>Status</span>'+pill(...attendanceStatus(p))+'</div><div class="detail-row"><span>Check-in</span><strong>'+esc(p.checkInTime&&(p.active||day(p.checkInTime)===day())?fmt(p.checkInTime):'—')+'</strong></div><div class="detail-row"><span>Check-out</span><strong>'+esc(p.checkOutTime&&day(p.checkOutTime)===day()?fmt(p.checkOutTime):'—')+'</strong></div><div class="detail-row"><span>Record sync</span>'+(latest?pill(latest.syncStatus==='synced'?'synced':'pending',latest.syncStatus==='synced'?'Synced':'Pending'):'—')+'</div></div></section></div><section class="panel"><div class="panel-head"><h2>Recent activity</h2><button class="link" data-action="nav" data-view="history">View history</button></div>'+recordsTable(events.slice(0,5))+'</section>';
+ return '<div class="page-title"><div><h1>Hello, '+esc(user.riderName.split(' ')[0])+'</h1><p>'+esc(dateLabel(day()))+'</p></div></div><div class="rider-card"><div><section class="shift-hero"><small>My current shift</small><h2>'+esc(p.pendingId?'Awaiting approval':active?'You are on shift':'Ready to start?')+'</h2><p>'+esc(p.pendingId?'Your request has been recorded.':active?p.shiftTime:'Check in to record your attendance.')+'</p>'+(p.pendingId?'<p>Approval pending. Wait for manager’s decision.</p>'+btn('View request','nav','secondary','data-view="approvals"'):btn(active?'Check out':'Check in',active?'checkout':'checkin',active?'danger':'',(!p.riderId||(!DEMO&&!profileReady))?'disabled':''))+'</section>'+(pendingReq?'<div class="notice"><strong>Waiting for approval</strong><p>'+esc(pendingReq.reason)+'</p></div>':'')+'</div><section class="panel"><div class="panel-head"><h2>Today’s details</h2></div><div class="cardbody"><div class="detail-row"><span>Status</span>'+pill(...attendanceStatus(p))+'</div><div class="detail-row"><span>Check-in</span><strong>'+esc(p.checkInTime&&(p.active||day(p.checkInTime)===day())?fmt(p.checkInTime):'—')+'</strong></div><div class="detail-row"><span>Check-out</span><strong>'+esc(p.checkOutTime&&day(p.checkOutTime)===day()?fmt(p.checkOutTime):'—')+'</strong></div><div class="detail-row"><span>Record sync</span>'+(latest?pill(latest.syncStatus==='synced'?'synced':'pending',latest.syncStatus==='synced'?'Synced':'Pending'):'—')+'</div></div></section></div><section class="panel"><div class="panel-head"><h2>Recent activity</h2><button class="link" data-action="nav" data-view="history">View history</button></div>'+recordsTable(events.slice(0,5))+'</section>';
 }
-function refresh(){if(!user)return loginPage();if(wizard)return;const body=user.role==='manager'?'<div class="content">'+(view==='approvals'?approvalPanel():view==='reports'?reports():overview())+'</div>':'<div class="rider-wrap">'+(view==='approvals'?approvalPanel():view==='history'?'<div class="page-title"><h1>My attendance history</h1></div><section class="panel">'+recordsTable(events)+'</section>':riderHome())+'</div>';const focus=document.activeElement?.id,caret=focus==='search'?document.activeElement.selectionStart:null;app.innerHTML=shell(body);if(focus==='search'&&$('search')){$('search').focus();if(caret!==null)try{$('search').setSelectionRange(caret,caret);}catch(e){}}}
+function refresh(){if(!user)return loginPage();if(wizard)return;const body=user.role==='manager'?'<div class="content">'+(view==='approvals'?approvalPanel():view==='reports'?reports():overview())+'</div>':'<div class="rider-wrap">'+(view==='approvals'?approvalPanel():view==='history'?'<div class="page-title"><h1>My attendance history</h1></div><section class="panel">'+recordsTable(events)+'</section>':riderHome())+'</div>';const focus=document.activeElement?.id,caret=focus==='search'?document.activeElement.selectionStart:null;app.innerHTML=shell(dataNotice()+body);if(busy)setBusy(true);if(focus==='search'&&$('search')){$('search').focus();if(caret!==null)try{$('search').setSelectionRange(caret,caret);}catch(e){}}}
 function stopCamera(){clearInterval(cameraTimer);cameraTimer=null;if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}}
 function canSkipGeo(){return !DEMO && user?.role==='rider' && user.riderId==='FAR044' && user.geoExempt===true;}
-function testGeo(){return {latitude:'',longitude:'',accuracy:null,address:'TEST — GPS skipped',geoOverride:true};}
-function startWizard(type){const p=profile();if(p.pendingId||type==='checkin'&&p.active||type==='checkout'&&!p.active)return toast('Shift status changed. Refresh and try again.',true);wizard={type,step:0,transactionId:id(),shiftTime:type==='checkout'?p.shiftTime:'',totalRides:'',totalKms:'',manualOrders:'0',manualKms:'0',lastOrder:'No',orderId:'',geo:canSkipGeo()?testGeo():null,selfie:'',reason:''};renderWizard();}
+function testGeo(){return {latitude:'',longitude:'',accuracy:null,address:'TEST — GPS not collected (FAR044 exemption)',geoOverride:true};}
+function startWizard(type){if(!DEMO&&!profileReady)return toast('Waiting for verified live shift status.',true);const p=profile();if(p.pendingId||type==='checkin'&&p.active||type==='checkout'&&!p.active)return toast('Shift status changed. Refresh and try again.',true);wizard={type,step:0,transactionId:id(),shiftTime:type==='checkout'?p.shiftTime:'',totalRides:'',totalKms:'',manualOrders:'0',manualKms:'0',lastOrder:'No',orderId:'',geo:canSkipGeo()?testGeo():null,selfie:'',reason:'',addressTask:null};renderWizard();}
 function renderWizard(){
  if(!wizard)return;const w=wizard,ci=w.type==='checkin',stages=ci?['Select shift','Verify location','Capture selfie','Review check-in']:['Verify location','Delivery details','Review check-out'],step=w.step;
  let inside='';
@@ -113,16 +118,67 @@ function renderWizard(){
 function kmSummary(w){const sum=(Number(w.totalKms)||0)+(Number(w.manualKms)||0);return 'Total: '+sum.toFixed(2)+' km · Extra: '+Math.max(0,sum-70).toFixed(2)+' km';}
 function advance(){const w=wizard,ci=w.type==='checkin';if(ci&&w.step===0){w.shiftTime=$('shift').value;if(!w.shiftTime)return toast('Select a shift.',true);}else if(w.step===(ci?1:0)){if(!w.geo)return toast('Verify your location first.',true);}else if(ci&&w.step===2){if(!w.selfie)return toast('Capture your selfie first.',true);stopCamera();}else if(!ci&&w.step===1){for(const k of ['totalRides','totalKms','manualOrders','manualKms']){const el=$(k);if(!el.checkValidity()||el.value==='')return toast('Enter valid delivery details.',true);w[k]=el.value;}w.lastOrder=$('lastOrder').value;w.orderId=$('orderId').value.trim();if(w.lastOrder==='Yes'&&!w.orderId)return toast('Enter the last order ID.',true);}w.step++;renderWizard();}
 function distance(lat,lon){const r=Math.PI/180,a=Math.sin((lat-cfg.hub.latitude)*r/2)**2+Math.cos(lat*r)*Math.cos(cfg.hub.latitude*r)*Math.sin((lon-cfg.hub.longitude)*r/2)**2;return 6371000*2*Math.atan2(Math.sqrt(a),Math.sqrt(Math.max(0,1-a)));}
-async function gps(){const w=wizard;if(canSkipGeo()){w.geo=testGeo();renderWizard();return;}try{const p=DEMO?{coords:{latitude:cfg.hub.latitude,longitude:cfg.hub.longitude,accuracy:12}}:await new Promise((resolve,reject)=>{toast('Getting GPS location…');navigator.geolocation.getCurrentPosition(resolve,reject,{enableHighAccuracy:true,timeout:18000,maximumAge:0});});if(wizard!==w)return;const {latitude,longitude,accuracy}=p.coords,d=distance(latitude,longitude);if(accuracy>cfg.hub.maxAccuracy)throw Error('GPS accuracy is too low. Try outdoors.');if(d>cfg.hub.radius)throw Error('You are '+Math.round(d)+' m from the store. Maximum '+cfg.hub.radius+' m.');w.geo={latitude,longitude,accuracy,address:cfg.hub.name+' · '+Math.round(d)+' m from hub'};renderWizard();toast('GPS location verified.');}catch(e){if(wizard===w){w.geo=null;renderWizard();toast(e.message||'Location permission denied.',true);}}}
-async function camera(){const w=wizard;stopCamera();w.selfie='';try{
+async function gps(){const w=wizard,step=w.step;if(canSkipGeo()){w.geo=testGeo();renderWizard();return;}try{
+ const p=DEMO?{coords:{latitude:cfg.hub.latitude,longitude:cfg.hub.longitude,accuracy:12}}:await new Promise((resolve,reject)=>{toast('Getting GPS location…');navigator.geolocation.getCurrentPosition(resolve,reject,{enableHighAccuracy:true,timeout:15000,maximumAge:15000});});
+ if(wizard!==w||w.step!==step)return;const {latitude,longitude,accuracy}=p.coords,d=distance(latitude,longitude);
+ if(accuracy>cfg.hub.maxAccuracy)throw Error('GPS accuracy is too low. Try outdoors.');
+ if(d>cfg.hub.radius)throw Error('You are '+Math.round(d)+' m from the store. Maximum '+cfg.hub.radius+' m.');
+ w.geo={latitude,longitude,accuracy,address:cfg.hub.name+' · '+latitude.toFixed(5)+', '+longitude.toFixed(5)+' (street address unavailable)'};
+ const geo=w.geo;w.selfie='';w.addressTask=null;renderWizard();toast('GPS location verified.');
+ if(!DEMO)w.addressTask=command('locationDetails',geo).then(loc=>{
+   if(wizard===w&&w.geo===geo&&typeof loc.address==='string'){geo.address=loc.address;if(w.step===(w.type==='checkin'?1:0))renderWizard();}
+ }).catch(()=>{});
+ }catch(e){if(wizard===w){w.geo=null;renderWizard();toast(e.message||'Location permission denied.',true);}}}
+// A lightweight focus/lighting gate, not face recognition or a tamper-proof identity check.
+// Measure the central image region at a fixed resolution BEFORE adding text.
+function photoQuality(rgba,width,height){
+ const gray=new Float32Array(width*height);let total=0;
+ for(let i=0;i<gray.length;i++){const j=i*4;gray[i]=.299*rgba[j]+.587*rgba[j+1]+.114*rgba[j+2];total+=gray[i];}
+ const brightness=total/gray.length;let sum=0,sumSq=0,count=0;
+ for(let y=1;y<height-1;y++)for(let x=1;x<width-1;x++){const i=y*width+x,v=gray[i-1]+gray[i+1]+gray[i-width]+gray[i+width]-4*gray[i];sum+=v;sumSq+=v*v;count++;}
+ const sharpness=count?sumSq/count-(sum/count)**2:0;
+ return {brightness,sharpness,ok:brightness>=35&&brightness<=235&&sharpness>=55};
+}
+function photoLines(ctx,text,maxWidth){
+ const lines=[];let line='';
+ for(const word of String(text).split(/\s+/)){if(line&&ctx.measureText(line+' '+word).width>maxWidth){lines.push(line);line=word;}else line+=(line?' ':'')+word;}
+ if(line)lines.push(line);return lines;
+}
+function watermarkPhoto(canvas,geo,capturedAt){
+ const ctx=canvas.getContext('2d'),font=Math.max(12,Math.round(canvas.width/39)),pad=Math.max(8,Math.round(font*.7)),lh=Math.round(font*1.35);
+ ctx.font=font+'px sans-serif';
+ const lines=[new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',year:'numeric',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true}).format(capturedAt)+' IST',...photoLines(ctx,geo?.address||'Location unavailable',canvas.width-2*pad)];
+ const height=lines.length*lh+2*pad;
+ // Add a separate strip so the watermark never covers any part of the face.
+ const stamped=document.createElement('canvas');stamped.width=canvas.width;stamped.height=canvas.height+height;
+ const out=stamped.getContext('2d');out.drawImage(canvas,0,0);out.fillStyle='#16342b';out.fillRect(0,canvas.height,canvas.width,height);out.font=font+'px sans-serif';out.fillStyle='#fff';out.textBaseline='top';
+ lines.forEach((line,i)=>out.fillText(line,pad,canvas.height+pad+i*lh,canvas.width-2*pad));
+ return stamped.toDataURL('image/jpeg',.67);
+}
+async function camera(){const w=wizard;stopCamera();w.selfie='';const attempt=w.captureAttempt=id();renderWizard();const cameraButton=document.querySelector('[data-action="camera"]');if(cameraButton)cameraButton.disabled=true;try{
  if(DEMO){w.selfie='demo-selfie';renderWizard();toast('Demo selfie captured.');return;}
  if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera requires HTTPS or localhost.');
  const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:720},height:{ideal:720}},audio:false});
- if(wizard!==w||w.step!==2){s.getTracks().forEach(t=>t.stop());return;}stream=s;
- const video=$('video');video.srcObject=s;await video.play();if(wizard!==w||!stream)return;
+ if(wizard!==w||w.step!==2||w.captureAttempt!==attempt){s.getTracks().forEach(t=>t.stop());return;}stream=s;
+ const video=$('video');video.srcObject=s;await video.play();if(wizard!==w||!stream||w.captureAttempt!==attempt)return;
  let n=3;$('cameraStatus').textContent='Capturing in '+n+'…';
- cameraTimer=setInterval(()=>{if(wizard!==w||w.step!==2){stopCamera();return;}n--;if(n>0){$('cameraStatus').textContent='Capturing in '+n+'…';return;}try{if(!video.videoWidth)throw Error('Camera not ready. Retake photo.');const canvas=document.createElement('canvas'),scale=Math.min(1,720/video.videoWidth,720/video.videoHeight);canvas.width=Math.round(video.videoWidth*scale);canvas.height=Math.round(video.videoHeight*scale);const ctx=canvas.getContext('2d');ctx.drawImage(video,0,0,canvas.width,canvas.height);ctx.fillStyle='rgba(0,0,0,.65)';ctx.fillRect(0,canvas.height-30,canvas.width,30);ctx.font='13px sans-serif';ctx.fillStyle='#fff';ctx.fillText(fullDate(Date.now()),8,canvas.height-10);w.selfie=canvas.toDataURL('image/jpeg',.55);stopCamera();renderWizard();toast('Selfie captured.');}catch(e){stopCamera();toast(e.message,true);}},1000);
- }catch(e){stopCamera();toast(e.message||'Camera permission denied.',true);}}
+ cameraTimer=setInterval(async()=>{if(wizard!==w||w.step!==2){stopCamera();return;}n--;if(n>0){$('cameraStatus').textContent='Capturing in '+n+'…';return;}
+ clearInterval(cameraTimer);cameraTimer=null;
+ try{
+   if(!video.videoWidth||Math.min(video.videoWidth,video.videoHeight)<240)throw Error('Camera resolution too low. Retake photo.');
+   const canvas=document.createElement('canvas'),scale=Math.min(1,720/video.videoWidth,720/video.videoHeight);canvas.width=Math.round(video.videoWidth*scale);canvas.height=Math.round(video.videoHeight*scale);
+   canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
+   const q=document.createElement('canvas');q.width=q.height=256;const qctx=q.getContext('2d',{willReadFrequently:true}),crop=Math.min(canvas.width,canvas.height)*.75;
+   qctx.drawImage(canvas,(canvas.width-crop)/2,(canvas.height-crop)/2,crop,crop,0,0,256,256);
+   const quality=photoQuality(qctx.getImageData(0,0,256,256).data,256,256);
+   if(!quality.ok)throw Error(quality.brightness<35?'Photo is too dark. Improve lighting and retake.':quality.brightness>235?'Photo is overexposed. Retake away from strong light.':'Photo looks blurry. Hold the phone steady and retake.');
+   const capturedAt=Date.now();stopCamera();$('cameraStatus').textContent='Adding location and timestamp…';
+   if(w.addressTask)await Promise.race([w.addressTask,new Promise(resolve=>setTimeout(resolve,2500))]);
+   if(wizard!==w||w.step!==2||w.captureAttempt!==attempt)return;
+   w.selfie=watermarkPhoto(canvas,w.geo,capturedAt);if(w.selfie.length>650000){w.selfie='';throw Error('Photo too large. Retake.');}
+   renderWizard();toast('Clear selfie captured.');
+ }catch(e){stopCamera();w.selfie='';if(wizard===w&&w.step===2){renderWizard();toast(e.message,true);}}},1000);
+ }catch(e){stopCamera();if(wizard===w&&w.step===2&&w.captureAttempt===attempt){renderWizard();toast(e.message||'Camera permission denied.',true);}}}
 function demoNeeds(w,p){
  const starts=[420,480,540,960,1020,1320],ends=[1020,1080,1140,1560,1620,1920],index=SHIFTS.indexOf(w.shiftTime),now=Date.now();
  const startAt=(ms)=>{const local=ms+19800000,midnight=Math.floor(local/86400000)*86400000-19800000;let start=midnight+starts[index]*60000;if(starts[index]>=960&&new Date(local).getUTCHours()<12)start-=86400000;return start;};
@@ -145,22 +201,67 @@ async function command(action,payload={}){
  const idToken=await auth.currentUser.getIdToken(),controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),60000);
  try{const r=await fetch(cfg.appsScriptUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({action,...payload,idToken}),signal:controller.signal,redirect:'follow'});if(!r.ok)throw Error('Server response '+r.status);const result=await r.json();if(result.status!=='success')throw Error(result.message||'Request failed.');return result.data;}catch(e){if(e.name==='AbortError')throw Error('Request timed out. Retry using the same form.');throw e;}finally{clearTimeout(timeout);}
 }
-async function submitAttendance(reason=''){if(busy||!wizard)return;const w=wizard;setBusy(true);try{const result=await command('submit',{transactionId:w.transactionId,type:w.type,shiftTime:w.shiftTime,...w.geo,selfie:w.selfie,totalRides:w.totalRides,totalKms:w.totalKms,manualOrders:w.manualOrders,manualKms:w.manualKms,lastOrder:w.lastOrder,orderId:w.orderId,reason});if(result.state==='approval_required'){$('modalBody').innerHTML='<h2>Manager approval required</h2><p class="field-label">Reason for this shift exception</p><textarea id="reason" class="field" rows="4" maxlength="300" placeholder="Traffic / vehicle issue, manager instruction…"></textarea><div class="wizard-actions">'+btn('Back','close-modal','secondary')+btn('Request approval','submit-reason')+'</div>';$('modal').showModal();return;}if($('modal').open)$('modal').close();wizard=null;stopCamera();view='overview';refresh();toast(result.state==='pending'?'Approval sent to manager.':result.state==='saved'?'Attendance saved. Google Sheets sync pending.':'Request status: '+result.state);}catch(e){toast(e.message,true);}finally{setBusy(false);}}
-function stopListeners(){unsubs.forEach(fn=>fn());unsubs=[];if(subscriptions)subscriptions();subscriptions=null;if(sessionUnsub)sessionUnsub();sessionUnsub=null;}
-function listenerError(e){connection='Disconnected';toast('Live data unavailable: '+e.message,true);refresh();}
-function listenEvents(){if(DEMO){readDemo();return;}if(subscriptions)subscriptions();const col=FB.collection(db,'riderV2Events'),q=user.role==='manager'?FB.query(col,FB.where('day','==',selectedDay)):FB.query(col,FB.where('riderId','==',user.riderId),FB.orderBy('timestamp','desc'),FB.limit(30));subscriptions=FB.onSnapshot(q,s=>{events=s.docs.map(d=>({id:d.id,...d.data()}));refresh();},listenerError);}
+function reasonModal(){const body=$('modalBody');body.innerHTML='<h2>Manager approval required</h2><p class="field-label">Reason for this shift exception</p><textarea id="reason" class="field" rows="4" maxlength="300" placeholder="Traffic / vehicle issue, manager instruction…"></textarea><div class="wizard-actions">'+btn('Back','close-modal','secondary')+btn('Request approval','submit-reason')+'</div>';if(!$('modal').open)$('modal').showModal();}
+async function submitAttendance(reason=''){
+ if(busy||!wizard)return;const w=wizard;
+ // Local preview avoids a second large upload. Backend always independently decides.
+ if(!reason&&demoNeeds(w,profile())){reasonModal();return;}
+ setBusy(true);const submitButton=document.querySelector('[data-action="'+(reason?'submit-reason':'submit-attendance')+'"]');
+ if(submitButton)submitButton.textContent='Saving…';
+ try{
+  const result=await command('submit',{transactionId:w.transactionId,type:w.type,shiftTime:w.shiftTime,...w.geo,selfie:w.selfie,totalRides:w.totalRides,totalKms:w.totalKms,manualOrders:w.manualOrders,manualKms:w.manualKms,lastOrder:w.lastOrder,orderId:w.orderId,reason});
+  if(result.state==='approval_required'){reasonModal();return;}
+  if(!DEMO&&result.id){
+    // Use authoritative Firebase document to refresh after acknowledgement, never allow stale status to submit twice.
+    profileReady=false;const gen=listenerGeneration,uid=auth.currentUser?.uid;
+    FB.getDocFromServer(FB.doc(db,'riderV2Profiles',user.riderId)).then(s=>{
+      if(gen===listenerGeneration&&auth.currentUser?.uid===uid&&s.exists()){profiles=[s.data()];profileReady=true;refresh();}
+    }).catch(e=>{if(gen===listenerGeneration){listenerProblems.profile='Could not refresh shift status. Retry live data.';refresh();}});
+  }
+  if($('modal').open)$('modal').close();wizard=null;stopCamera();view=result.state==='pending'?'approvals':'overview';refresh();
+  toast(result.state==='pending'?'Approval request saved. See Approvals.':result.state==='saved'?'Attendance saved. Google Sheets sync pending.':'Request status: '+result.state);
+ }catch(e){toast(e.message,true);}finally{if(submitButton)submitButton.textContent=reason?'Request approval':'Submit attendance';setBusy(false);}
+}
+function stopListeners(){listenerGeneration++;eventGeneration++;unsubs.forEach(fn=>fn());unsubs=[];if(subscriptions)subscriptions();subscriptions=null;if(sessionUnsub)sessionUnsub();sessionUnsub=null;}
+function liveProblem(key,e){if(key==='profile')profileReady=false;if(key==='approvals')approvalReady=false;if(key==='events')eventReady=false;console.warn('Live data '+key,e.code||e.message);listenerProblems[key]=key==='profile'?'Shift status unavailable.':key==='events'?'Attendance history unavailable.':key==='session'?'Session verification unavailable.':'Approval data unavailable.';connection='Partial connection';refresh();}
+function liveOkay(key){delete listenerProblems[key];connection=Object.keys(listenerProblems).length?'Partial connection':'Live';}
+function docs(s){return s.docs.map(d=>({id:d.id,...d.data()}));}
+function latest(list,n){return [...list].sort((a,b)=>b.timestamp-a.timestamp).slice(0,n);}
+// Use optimized composite query when available; automatically fall back to single-field query and sort locally.
+function watchQuery(primary,fallback,onData,onError,isCurrent){
+ let stop=()=>{},closed=false,switched=false;
+ const attach=q=>{stop=FB.onSnapshot(q,{includeMetadataChanges:true},s=>{if(!closed&&isCurrent()&&!s.metadata.fromCache)onData(s);},e=>{
+  if(closed||!isCurrent())return;
+  if(!switched&&fallback&&e.code==='failed-precondition'){switched=true;stop();attach(fallback);}else onError(e);
+ });};
+ attach(primary);return ()=>{closed=true;stop();};
+}
+function listenEvents(){
+ if(DEMO){readDemo();return;}if(subscriptions)subscriptions();const gen=listenerGeneration,evgen=++eventGeneration,uid=auth.currentUser.uid;
+ eventReady=false;const col=FB.collection(db,'riderV2Events'),manager=user.role==='manager',simple=FB.query(col,FB.where(manager?'day':'riderId','==',manager?selectedDay:user.riderId));
+ const q=manager?simple:FB.query(col,FB.where('riderId','==',user.riderId),FB.orderBy('timestamp','desc'),FB.limit(30));
+ subscriptions=watchQuery(q,manager?null:simple,s=>{events=manager?docs(s):latest(docs(s),30);eventReady=true;liveOkay('events');refresh();},e=>liveProblem('events',e),()=>gen===listenerGeneration&&evgen===eventGeneration&&auth.currentUser?.uid===uid);
+}
 function setupListeners(){
- stopListeners();profiles=[];events=[];approvals=[];pending=[];view='overview';selectedDay=day();if(DEMO){connection='Demo';readDemo();return;}
- connection='Connecting';const pCol=FB.collection(db,'riderV2Profiles'),aCol=FB.collection(db,'riderV2Approvals');
+ stopListeners();profiles=[];events=[];approvals=[];pending=[];view='overview';selectedDay=day();listenerProblems={};profileReady=approvalReady=eventReady=DEMO;
+ if(DEMO){connection='Demo';readDemo();return;}
+ connection='Connecting';const gen=listenerGeneration,uid=auth.currentUser.uid,current=()=>gen===listenerGeneration&&auth.currentUser?.uid===uid&&!logoutTask;
+ const watch=(q,fn,error)=>FB.onSnapshot(q,{includeMetadataChanges:true},s=>{if(current()&&!s.metadata.fromCache)fn(s);},e=>{if(current())error(e);});
+ const pCol=FB.collection(db,'riderV2Profiles'),aCol=FB.collection(db,'riderV2Approvals');
  if(user.role==='manager'){
-  unsubs.push(FB.onSnapshot(pCol,s=>{profiles=s.docs.map(d=>d.data());connection=s.metadata.fromCache?'Cached':'Live';refresh();},listenerError));
-  unsubs.push(FB.onSnapshot(FB.query(aCol,FB.where('status','==','pending'),FB.orderBy('timestamp','desc')),s=>{pending=s.docs.map(d=>({id:d.id,...d.data()}));refresh();},listenerError));
-  unsubs.push(FB.onSnapshot(FB.query(aCol,FB.orderBy('timestamp','desc'),FB.limit(50)),s=>{approvals=s.docs.map(d=>({id:d.id,...d.data()}));refresh();},listenerError));
+  unsubs.push(watch(pCol,s=>{profiles=s.docs.map(d=>d.data());profileReady=true;liveOkay('profile');refresh();},e=>liveProblem('profile',e)));
+  // A single-field equality query does not require a composite index. All pending requests are included.
+  unsubs.push(watch(FB.query(aCol,FB.where('status','==','pending')),s=>{pending=latest(docs(s),Infinity);approvalReady=true;liveOkay('approvals');refresh();},e=>liveProblem('approvals',e)));
+  unsubs.push(watch(FB.query(aCol,FB.orderBy('timestamp','desc'),FB.limit(50)),s=>{approvals=docs(s);liveOkay('approval history');refresh();},e=>liveProblem('approval history',e)));
  }else{
-  unsubs.push(FB.onSnapshot(FB.doc(db,'riderV2Profiles',user.riderId),s=>{const p=s.data();if(p&&p.activeUid!==auth.currentUser?.uid){logout(false);toast('Device session was replaced. Sign in again.',true);return;}profiles=p?[p]:[];connection=s.metadata.fromCache?'Cached':'Live';refresh();},listenerError));
-  unsubs.push(FB.onSnapshot(FB.query(aCol,FB.where('riderId','==',user.riderId),FB.orderBy('timestamp','desc'),FB.limit(30)),s=>{approvals=s.docs.map(d=>({id:d.id,...d.data()}));pending=approvals.filter(a=>a.status==='pending');refresh();},listenerError));
+  unsubs.push(watch(FB.doc(db,'riderV2Profiles',user.riderId),s=>{const p=s.data();if(!p||p.activeUid!==uid){logout(false,'Device session was replaced. Sign in again.');return;}profiles=[p];profileReady=true;liveOkay('profile');refresh();},e=>liveProblem('profile',e)));
+  // All own approval requests, including pending, with local sort. No composite index needed.
+  unsubs.push(watch(FB.query(aCol,FB.where('riderId','==',user.riderId)),s=>{const all=docs(s);approvals=latest(all,30);pending=latest(all.filter(a=>a.status==='pending'),Infinity);approvalReady=true;liveOkay('approvals');refresh();},e=>liveProblem('approvals',e)));
  }
- sessionUnsub=FB.onSnapshot(FB.doc(db,'riderV2Sessions',auth.currentUser.uid),s=>{if(!s.exists())logout(false);},()=>logout(false));
+ sessionUnsub=watch(FB.doc(db,'riderV2Sessions',uid),s=>{if(!s.exists()){logout(false,'Session ended. Sign in again.');return;}liveOkay('session');},e=>{
+  if(e.code==='permission-denied')logout(false,'Session expired or revoked. Sign in again.');
+  else liveProblem('session',e);
+ });
  listenEvents();refresh();
 }
 async function initLive(){
@@ -168,18 +269,30 @@ async function initLive(){
  if(!cfg.firebase.appId||cfg.firebase.appId.startsWith('PASTE_'))throw Error('Paste the full Firebase web app config from Project settings first.');
  const version='11.6.1',base='https://www.gstatic.com/firebasejs/'+version+'/firebase-';
  const [a,b,c]=await Promise.all([import(base+'app.js'),import(base+'auth.js'),import(base+'firestore.js')]);FB={...a,...b,...c};
- const firebaseApp=FB.initializeApp(cfg.firebase);auth=FB.getAuth(firebaseApp);db=FB.getFirestore(firebaseApp);await FB.setPersistence(auth,FB.browserSessionPersistence);await auth.authStateReady();liveReady=true;
- if(auth.currentUser){try{const s=await FB.getDoc(FB.doc(db,'riderV2Sessions',auth.currentUser.uid));if(s.exists()){const data=s.data();if(data.expiresAt.toMillis()>Date.now()){user=data;setupListeners();return;}}}catch(e){}await FB.signOut(auth);}
+ const firebaseApp=FB.initializeApp(cfg.firebase);auth=FB.getAuth(firebaseApp);db=FB.getFirestore(firebaseApp);await FB.setPersistence(auth,FB.browserSessionPersistence);await auth.authStateReady();
+ if(auth.currentUser){try{const s=await FB.getDocFromServer(FB.doc(db,'riderV2Sessions',auth.currentUser.uid));if(s.exists()){const data=s.data();if(data.expiresAt.toMillis()>Date.now()){user=data;setupListeners();return;}}}catch(e){}await FB.signOut(auth);}
 }
 function demoLogin(role){user=role==='manager'?{riderId:'DEMO-MGR',riderName:'Demo Manager',role:'manager'}:{riderId:'DEMO001',riderName:'Aman Verma',role:'rider'};sessionStorage.setItem('farmako-demo-role',role);setupListeners();}
-async function login(){if(busy)return;const riderId=$('riderId').value.trim(),pin=$('pin').value.trim();setBusy(true);try{
+async function login(){if(busy||authStarting||logoutTask)return;const riderId=$('riderId').value.trim(),pin=$('pin').value.trim();setBusy(true);try{
  if(DEMO){if(riderId.toUpperCase()==='DEMO-MGR'&&pin==='1234')demoLogin('manager');else if(riderId.toUpperCase()==='DEMO001'&&pin==='1234')demoLogin('rider');else throw Error('Use the demo buttons or demo ID and PIN 1234.');return;}
  if(!liveReady)throw Error('Firebase is still connecting. Check setup.');
  if(!auth.currentUser)await FB.signInAnonymously(auth);
  let deviceId=localStorage.getItem('farmako_device_id');if(!deviceId){deviceId='dev_'+id();localStorage.setItem('farmako_device_id',deviceId);}
  user=await command('login',{riderId,pin,deviceId});setupListeners();toast('Signed in.');
  }catch(e){toast(e.message,true);}finally{setBusy(false);}}
-async function logout(revoke=true){stopCamera();stopListeners();wizard=null;if(DEMO)sessionStorage.removeItem('farmako-demo-role');else if(auth?.currentUser){try{if(revoke)await command('logout');}catch(e){}await FB.signOut(auth);}user=null;profiles=[];pending=[];events=[];approvals=[];loginPage();}
+async function logout(revoke=true,message=''){
+ if(logoutTask)return logoutTask;
+ setBusy(true);stopCamera();stopListeners();wizard=null;if($('modal')?.open)$('modal').close();
+ logoutTask=(async()=>{
+  if(DEMO)sessionStorage.removeItem('farmako-demo-role');
+  else if(auth?.currentUser){
+   try{if(revoke)await command('logout');}catch(e){console.warn('Session revocation failed',e.message);}
+   try{await FB.signOut(auth);}catch(e){console.warn('Local sign-out failed',e.message);}
+  }
+  user=null;profiles=[];pending=[];events=[];approvals=[];profileReady=approvalReady=eventReady=false;listenerProblems={};loginPage();
+ })();
+ try{await logoutTask;}finally{logoutTask=null;setBusy(false);if(message)toast(message,true);}
+}
 function navigate(next){if(wizard){stopCamera();wizard=null;}view=next;filter='';statusFilter='all';if(next==='overview'&&selectedDay!==day()){selectedDay=day();listenEvents();}refresh();}
 function exportCsv(){
  const cols=['id','timestamp','riderName','riderId','type','shiftTime','totalRides','totalKms','manualOrders','manualKms','extraKms','lastOrder','orderId','syncStatus','source'];
@@ -192,15 +305,15 @@ app.addEventListener('input',e=>{if(e.target.id==='search'){filter=e.target.valu
 app.addEventListener('change',e=>{if(e.target.id==='statusFilter'){statusFilter=e.target.value;$('riderTable').innerHTML=riderTable(profiles.filter(p=>p.role==='rider'));}if(e.target.id==='reportDate'&&e.target.value){selectedDay=e.target.value;events=[];listenEvents();refresh();}if(wizard&&e.target.id==='lastOrder'){wizard.lastOrder=e.target.value;$('orderGroup').hidden=wizard.lastOrder==='No';}if(wizard&&e.target.id==='shift')wizard.shiftTime=e.target.value;});
 document.addEventListener('click',async e=>{
  const b=e.target.closest('[data-action]');if(!b||b.disabled)return;
- const action=b.dataset.action;try{
+ const action=b.dataset.action;if(busy)return;try{
  switch(action){
   case 'demo-manager':demoLogin('manager');break;case 'demo-rider':demoLogin('rider');break;
   case 'reset-demo':localStorage.removeItem(demoKey);toast('Demo reset.');break;
   case 'logout':await logout();break;
-  case 'nav':navigate(b.dataset.view);break;
+  case 'nav':navigate(b.dataset.view);break;case 'retry-data':setupListeners();break;
   case 'checkin':case 'checkout':startWizard(action);break;
   case 'cancel-wizard':stopCamera();wizard=null;refresh();break;
-  case 'wizard-back':stopCamera();if(wizard.step>0){wizard.step--;renderWizard();}else{wizard=null;refresh();}break;
+  case 'wizard-back':stopCamera();wizard.captureAttempt=null;if(wizard.step>0){wizard.step--;renderWizard();}else{wizard=null;refresh();}break;
   case 'wizard-next':advance();break;case 'gps':await gps();break;case 'camera':await camera();break;
   case 'submit-attendance':await submitAttendance();break;
   case 'submit-reason':{const reason=$('reason').value.trim();if(!reason)return toast('Enter a reason.',true);await submitAttendance(reason);break;}
@@ -212,7 +325,7 @@ document.addEventListener('click',async e=>{
 });
 window.addEventListener('pagehide',stopCamera);
 loginPage();
-if(DEMO){const role=sessionStorage.getItem('farmako-demo-role');if(role==='manager'||role==='rider')demoLogin(role);}else initLive().catch(e=>toast('Setup error: '+e.message,true));
+if(DEMO){const role=sessionStorage.getItem('farmako-demo-role');if(role==='manager'||role==='rider')demoLogin(role);}else initLive().then(()=>{liveReady=true;}).catch(e=>toast('Setup error: '+e.message,true)).finally(()=>{authStarting=false;if(!user){const button=document.querySelector?.('#loginForm button[type=submit]');if(button){button.disabled=false;button.textContent='Sign in';}}});
 
 </script>
 </body></html>
